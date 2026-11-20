@@ -1,3 +1,4 @@
+import math
 import random
 
 from core.config import CHUNK_SIZE, LOCAL_H, LOCAL_W, TILE_SIZE
@@ -8,6 +9,9 @@ from world.biome import Biome
 from world.location_type import LocationType
 
 WALL_TILES = {"water", "rock", "house_wall"}
+ROAD_TILES = {"road", "bridge_h", "bridge_v"}
+BRIDGE_TILES = {"bridge_h", "bridge_v"}
+ROAD_WIDTH = 2
 
 VEGETATION_TILES = {"tree", "cactus"}
 SOLID_OBJECTS = {"cactus"}
@@ -294,6 +298,109 @@ def _apply_village(tiles, w, h, rng):
         houses.append((hx, hy, hw, hh))
 
 
+def _line_tiles(x0, y0, x1, y1):
+    """Целые точки линии (алгоритм Брезенхэма) для дорожного полотна."""
+    dx = abs(x1 - x0)
+    dy = -abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx + dy
+    x, y = x0, y0
+    while True:
+        yield x, y
+        if x == x1 and y == y1:
+            break
+        e2 = 2 * err
+        if e2 >= dy:
+            err += dy
+            x += sx
+        if e2 <= dx:
+            err += dx
+            y += sy
+
+
+def _stamp_road(tiles, w, h, tx, ty, bridge, bridge_horizontal):
+    """Кладёт клетку дороги. Вода становится мостом, если он разрешён."""
+    for oy in range(ROAD_WIDTH):
+        for ox in range(ROAD_WIDTH):
+            x, y = tx + ox, ty + oy
+            if not (0 <= x < w and 0 <= y < h):
+                continue
+            tile = tiles[y][x]
+            if tile in ("house_wall", "house_floor", "door"):
+                continue
+            if tile == "water":
+                if bridge:
+                    tiles[y][x] = (
+                        "bridge_h" if bridge_horizontal else "bridge_v"
+                    )
+                continue
+            if tile in BRIDGE_TILES:
+                continue
+            tiles[y][x] = "road"
+
+
+def _apply_local_road(
+    tiles, w, h, road_dirs, bridge, river_axis, rng
+):
+    """Рисует дорогу от краёв карты к центру и мосты через воду."""
+    dirs = set(road_dirs or ())
+    if bridge:
+        # Мост должен пересекать реку целиком, даже если дорога кончается здесь.
+        if "n" in dirs or "s" in dirs:
+            dirs.update(("n", "s"))
+        else:
+            dirs.update(("w", "e"))
+    if not dirs:
+        dirs = {"w", "e"}
+
+    cx, cy = w // 2, h // 2
+    # Небольшой сдвиг делает дорогу естественнее, но края остаются в центре.
+    lane_x = min(w - ROAD_WIDTH - 1, max(1, cx + rng.randint(-2, 2)))
+    lane_y = min(h - ROAD_WIDTH - 1, max(1, cy + rng.randint(-2, 2)))
+    bridge_horizontal = river_axis != "h"
+
+    starts = {
+        "n": (lane_x, 0),
+        "s": (lane_x, h - 1),
+        "w": (0, lane_y),
+        "e": (w - 1, lane_y),
+    }
+    for direction in sorted(dirs):
+        if direction not in starts:
+            continue
+        x0, y0 = starts[direction]
+        for tx, ty in _line_tiles(x0, y0, lane_x, lane_y):
+            _stamp_road(
+                tiles, w, h, tx, ty, bridge, bridge_horizontal
+            )
+
+
+def _apply_river(tiles, w, h, rng, axis):
+    """Река на локальной карте: полоса воды поперёк дороги."""
+    phase = rng.uniform(0.0, math.tau)
+    amplitude = rng.uniform(1.5, 3.5)
+    thickness = rng.randint(5, 7)
+    half = thickness // 2
+
+    if axis == "h":
+        base = h // 2
+        for x in range(w):
+            offset = int(math.sin(x * 0.09 + phase) * amplitude)
+            center = base + offset
+            for y in range(center - half, center + half + 1):
+                if 0 <= y < h:
+                    tiles[y][x] = "water"
+    else:
+        base = w // 2
+        for y in range(h):
+            offset = int(math.sin(y * 0.09 + phase) * amplitude)
+            center = base + offset
+            for x in range(center - half, center + half + 1):
+                if 0 <= x < w:
+                    tiles[y][x] = "water"
+
+
 def _apply_quest_site(tiles, w, h, rng):
     cx, cy = w // 2, h // 2
     radius = 20
@@ -372,7 +479,7 @@ def _make_resources(tiles, w, h, biome, location_type, rng, blocked):
                 ty = rng.randint(6, h - 7)
                 if (tx, ty) in occupied:
                     continue
-                if tiles[ty][tx] in WALL_TILES:
+                if tiles[ty][tx] in WALL_TILES or tiles[ty][tx] in ROAD_TILES:
                     continue
                 if abs(tx - cx) < 8 and abs(ty - cy) < 8:
                     continue
@@ -400,7 +507,7 @@ def _make_props(tiles, w, h, biome, location_type, rng, blocked=None):
     def free(tx, ty, margin=2):
         if not (margin <= tx < w - margin and margin <= ty < h - margin):
             return False
-        if tiles[ty][tx] in WALL_TILES or (tx, ty) in blocked:
+        if tiles[ty][tx] in WALL_TILES or tiles[ty][tx] in ROAD_TILES or (tx, ty) in blocked:
             return False
         for ox, oy in occupied:
             if abs(ox - tx) < 3 and abs(oy - ty) < 3:
@@ -447,7 +554,14 @@ def _make_props(tiles, w, h, biome, location_type, rng, blocked=None):
 
 
 def generate_local_map(
-    biome, seed, neighbors=None, location_type=LocationType.WILD, player_state=None
+    biome,
+    seed,
+    neighbors=None,
+    location_type=LocationType.WILD,
+    player_state=None,
+    road_dirs=None,
+    bridge=False,
+    river_axis=None,
 ):
     rng = random.Random(seed + 7919)
     noise = ValueNoise(seed + 7777)
@@ -483,6 +597,15 @@ def generate_local_map(
                 if 0 <= x < w and 0 <= y < h:
                     tiles[y][x] = "stone"
         spawn_tile = (spawn_tx, spawn_ty)
+
+    # Река и дорога/мост из мира. В деревнях уже есть дорожный крест,
+    # поэтому дорогу там повторно не рисуем.
+    if bridge:
+        _apply_river(tiles, w, h, rng, river_axis or "h")
+    if not location_type.is_settlement and (road_dirs or bridge):
+        _apply_local_road(
+            tiles, w, h, road_dirs or (), bridge, river_axis, rng
+        )
 
     # Деревья и кактусы становятся отдельными объектами, земля под ними — обычный тайл.
     objects = [

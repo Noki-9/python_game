@@ -37,6 +37,8 @@ COLORS = {
     "tree": (50, 120, 60),
     "cactus": (70, 140, 80),
     "road": (170, 150, 110),
+    "bridge_h": (150, 112, 68),
+    "bridge_v": (150, 112, 68),
     "door": (130, 90, 60),
     "house_wall": (120, 100, 80),
     "house_floor": (160, 130, 100),
@@ -46,6 +48,7 @@ COLORS = {
 PICKUP_RADIUS = 44
 NPC_INTERACT_RADIUS = 64
 MINIMAP_SIZE = 180
+ZOOM_STEP = 1.15
 
 
 class LocalScene(Scene):
@@ -75,6 +78,7 @@ class LocalScene(Scene):
         self._last_hp = None
         self.steal_cooldown = 0.0
         self._minimap_cache = None
+        self._world_surface = None
         self.time = 0.0
 
         self._font_hint = pg.font.SysFont(None, 22)
@@ -100,6 +104,41 @@ class LocalScene(Scene):
             result[name] = seg.biome if seg else None
         return result
 
+    def _get_road_features(self):
+        """Дороги и мосты соседних клеток мира → направления для локальной карты."""
+        world = getattr(self.manager, "world", None)
+        if world is None:
+            return set(), None
+
+        gx, gy = self.segment.gx, self.segment.gy
+        road_dirs = set()
+        for name, (dx, dy) in (
+            ("n", (0, -1)),
+            ("s", (0, 1)),
+            ("w", (-1, 0)),
+            ("e", (1, 0)),
+        ):
+            seg = world.get(gx + dx, gy + dy)
+            if seg is not None and (seg.road or seg.bridge):
+                road_dirs.add(name)
+
+        river_axis = None
+        if self.segment.bridge:
+            rivers = getattr(world, "rivers", set())
+            horizontal = (gx - 1, gy) in rivers or (gx + 1, gy) in rivers
+            vertical = (gx, gy - 1) in rivers or (gx, gy + 1) in rivers
+            if horizontal and not vertical:
+                river_axis = "h"
+            elif vertical and not horizontal:
+                river_axis = "v"
+            else:
+                # Река поперёк дороги: если дорога идёт с севера/юга,
+                # то водная полоса горизонтальная.
+                river_axis = (
+                    "h" if ("n" in road_dirs or "s" in road_dirs) else "v"
+                )
+        return road_dirs, river_axis
+
     def on_enter(self, return_pos=None, entry_from=None):
         self.return_pos = return_pos
         self.notifications = []
@@ -122,9 +161,12 @@ class LocalScene(Scene):
             state.remember_village(self.segment.gx, self.segment.gy)
 
         neighbors = self._get_neighbors()
+        road_dirs, river_axis = self._get_road_features()
         self.map = self.segment.get_local_map(
             neighbors=neighbors,
             player_state=state,
+            road_dirs=road_dirs,
+            river_axis=river_axis,
         )
         for obj in self.map.objects:
             if isinstance(obj, ResourceNode) and (
@@ -391,6 +433,15 @@ class LocalScene(Scene):
                     mode="play",
                 )
                 return
+            if event.key in (pg.K_EQUALS, pg.K_KP_PLUS):
+                self._change_zoom(ZOOM_STEP)
+                return
+            if event.key in (pg.K_MINUS, pg.K_KP_MINUS):
+                self._change_zoom(1.0 / ZOOM_STEP)
+                return
+            if event.key == pg.K_0:
+                self._set_zoom(1.0)
+                return
             if event.key == pg.K_i:
                 self.manager.push_ui(
                     InventoryUI(screen.get_size(), self.manager.player_state)
@@ -473,8 +524,29 @@ class LocalScene(Scene):
             elif event.key == pg.K_SPACE:
                 self._player_attack()
 
-        elif event.type == pg.MOUSEBUTTONDOWN and event.button == 1:
-            self._player_attack()
+        elif event.type == pg.MOUSEBUTTONDOWN:
+            if event.button == 1:
+                self._player_attack()
+            elif event.button == 4:
+                self._change_zoom(ZOOM_STEP)
+            elif event.button == 5:
+                self._change_zoom(1.0 / ZOOM_STEP)
+        elif event.type == pg.MOUSEWHEEL:
+            if event.y > 0:
+                self._change_zoom(ZOOM_STEP)
+            elif event.y < 0:
+                self._change_zoom(1.0 / ZOOM_STEP)
+
+    # ================= Камера =================
+    def _set_zoom(self, zoom):
+        if not self.camera.set_zoom(zoom):
+            return
+        if self.player is not None:
+            self.camera.follow(self.player, self.map_w_px, self.map_h_px)
+        self._world_surface = None
+
+    def _change_zoom(self, factor):
+        self._set_zoom(self.camera.zoom * factor)
 
     # ================= Умения =================
     @staticmethod
@@ -608,8 +680,7 @@ class LocalScene(Scene):
 
     def _cast_projectile(self, ability):
         mx, my = pg.mouse.get_pos()
-        wx = mx + self.camera.x
-        wy = my + self.camera.y
+        wx, wy = self.camera.screen_to_world(mx, my)
         pcx = self.player.x + self.player.rect_x / 2
         pcy = self.player.y + self.player.rect_y / 2
         base_angle = math.atan2(wy - pcy, wx - pcx)
@@ -648,8 +719,7 @@ class LocalScene(Scene):
 
     def _cast_aoe_at_cursor(self, ability):
         mx, my = pg.mouse.get_pos()
-        wx = mx + self.camera.x
-        wy = my + self.camera.y
+        wx, wy = self.camera.screen_to_world(mx, my)
         pcx = self.player.x + self.player.rect_x / 2
         pcy = self.player.y + self.player.rect_y / 2
 
@@ -1349,7 +1419,15 @@ class LocalScene(Scene):
 
     # ================= Draw =================
     def draw(self, screen):
-        screen.fill((20, 20, 20))
+        sw, sh = screen.get_size()
+        vw, vh = self.camera.view_w, self.camera.view_h
+        if (
+            self._world_surface is None
+            or self._world_surface.get_size() != (vw, vh)
+        ):
+            self._world_surface = pg.Surface((vw, vh))
+        world = self._world_surface
+        world.fill((20, 20, 20))
 
         tx0, ty0, tx1, ty1 = self.camera.visible_tile_range(TILE_SIZE)
         tx1 = min(tx1, self.map.width)
@@ -1365,20 +1443,26 @@ class LocalScene(Scene):
                 variant = (tx * 73856093 ^ ty * 19349663) & 0x7FFFFFFF
                 image = tile_at(name, variant, self.time)
                 if image is not None:
-                    screen.blit(image, (sx, sy))
+                    world.blit(image, (sx, sy))
                 else:
                     pg.draw.rect(
-                        screen, COLORS.get(name, (255, 0, 255)), (sx, sy, TILE_SIZE, TILE_SIZE)
+                        world,
+                        COLORS.get(name, (255, 0, 255)),
+                        (sx, sy, TILE_SIZE, TILE_SIZE),
                     )
 
-        self._draw_props(screen)
-        self._draw_entities(screen)
-        self._draw_dropped_items(screen)
+        self._draw_props(world)
+        self._draw_entities(world)
+        self._draw_dropped_items(world)
         for p in self.projectiles:
-            p.draw(screen, self.camera)
-        self._draw_visual_effects(screen)
-        self._draw_particles(screen)
-        self._draw_quest_marker(screen)
+            p.draw(world, self.camera)
+        self._draw_visual_effects(world)
+        self._draw_particles(world)
+        self._draw_quest_marker(world)
+
+        if (vw, vh) != (sw, sh):
+            world = pg.transform.scale(world, (sw, sh))
+        screen.blit(world, (0, 0))
 
         self._draw_label(screen)
         self._draw_hud(screen)
@@ -1784,6 +1868,16 @@ class LocalScene(Scene):
         else:
             pg.draw.circle(screen, (100, 180, 255), (px, py), 3)
             pg.draw.circle(screen, (255, 255, 255), (px, py), 3, 1)
+
+        zoom_label = self._font_hud.render(
+            f"Масштаб: {int(round(self.camera.zoom * 100))}%  [колесо / +-]",
+            True,
+            (210, 220, 235),
+        )
+        screen.blit(
+            zoom_label,
+            (mm_x + MINIMAP_SIZE - zoom_label.get_width(), mm_y + MINIMAP_SIZE + 6),
+        )
 
     def _draw_notifications(self, screen):
         y = screen.get_height() - 220

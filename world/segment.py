@@ -23,7 +23,13 @@ class Segment:
         # Состояние деревни: peaceful | hostile | destroyed.
         self.village_state = "peaceful"
 
-    def get_local_map(self, neighbors=None, player_state=None):
+    def get_local_map(
+        self,
+        neighbors=None,
+        player_state=None,
+        road_dirs=None,
+        river_axis=None,
+    ):
         if self.local_map is None:
             from world.local_map import generate_local_map
 
@@ -33,6 +39,9 @@ class Segment:
                 neighbors=neighbors,
                 location_type=self.location_type,
                 player_state=player_state,
+                road_dirs=road_dirs,
+                bridge=self.bridge,
+                river_axis=river_axis,
             )
         return self.local_map
 

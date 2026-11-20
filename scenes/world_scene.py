@@ -21,6 +21,7 @@ from ui.skills_ui import SkillsUI
 from world.biome import Biome
 
 SEG_SIZE = 16
+ZOOM_STEP = 1.15
 CAM_PAN_SPEED = 600
 MOVE_REPEAT_DELAY = 0.2
 
@@ -107,6 +108,7 @@ class WorldScene(Scene):
         self._font_small = pg.font.SysFont(None, 16)
 
         self._fog_surface = None
+        self._view_surface = None
         self._minimap_surf = None
         self._minimap_dirty = True
         self._minimap_full = None
@@ -596,16 +598,55 @@ class WorldScene(Scene):
     def _center_camera(self):
         cx = self.gx * SEG_SIZE + SEG_SIZE / 2
         cy = self.gy * SEG_SIZE + SEG_SIZE / 2
-        self.camera.x = max(
-            0, min(cx - self.camera.view_w / 2, self.map_w_px - self.camera.view_w)
-        )
-        self.camera.y = max(
-            0, min(cy - self.camera.view_h / 2, self.map_h_px - self.camera.view_h)
-        )
+        if self.map_w_px <= self.camera.view_w:
+            self.camera.x = (self.map_w_px - self.camera.view_w) / 2
+        else:
+            self.camera.x = max(
+                0,
+                min(
+                    cx - self.camera.view_w / 2,
+                    self.map_w_px - self.camera.view_w,
+                ),
+            )
+        if self.map_h_px <= self.camera.view_h:
+            self.camera.y = (self.map_h_px - self.camera.view_h) / 2
+        else:
+            self.camera.y = max(
+                0,
+                min(
+                    cy - self.camera.view_h / 2,
+                    self.map_h_px - self.camera.view_h,
+                ),
+            )
+
+    def _set_zoom(self, zoom):
+        if not self.camera.set_zoom(zoom):
+            return
+        self._center_camera()
+        self._fog_surface = None
+        self._view_surface = None
+
+    def _change_zoom(self, factor):
+        self._set_zoom(self.camera.zoom * factor)
 
     # ================= Ввод =================
     def handle_event(self, event):
+        if event.type == pg.MOUSEWHEEL:
+            if event.y > 0:
+                self._change_zoom(ZOOM_STEP)
+            elif event.y < 0:
+                self._change_zoom(1.0 / ZOOM_STEP)
+            return
         if event.type == pg.KEYDOWN:
+            if event.key in (pg.K_EQUALS, pg.K_KP_PLUS):
+                self._change_zoom(ZOOM_STEP)
+                return
+            if event.key in (pg.K_MINUS, pg.K_KP_MINUS):
+                self._change_zoom(1.0 / ZOOM_STEP)
+                return
+            if event.key == pg.K_0:
+                self._set_zoom(1.0)
+                return
             if event.key == pg.K_F5:
                 from core.save_load import save_game
 
@@ -727,9 +768,9 @@ class WorldScene(Scene):
             self.state.waypoint = (gx, gy)
 
     def _screen_to_segment_any(self, screen_pos):
-        sx, sy = screen_pos
-        gx = int((sx + self.camera.x) // SEG_SIZE)
-        gy = int((sy + self.camera.y) // SEG_SIZE)
+        wx, wy = self.camera.screen_to_world(*screen_pos)
+        gx = int(wx // SEG_SIZE)
+        gy = int(wy // SEG_SIZE)
         if not (0 <= gx < self.world.width and 0 <= gy < self.world.height):
             return None, None
         return gx, gy
@@ -781,9 +822,9 @@ class WorldScene(Scene):
         self._center_camera()
 
     def _screen_to_segment(self, screen_pos):
-        sx, sy = screen_pos
-        gx = int((sx + self.camera.x) // SEG_SIZE)
-        gy = int((sy + self.camera.y) // SEG_SIZE)
+        wx, wy = self.camera.screen_to_world(*screen_pos)
+        gx = int(wx // SEG_SIZE)
+        gy = int(wy // SEG_SIZE)
         if not self.world.is_passable(gx, gy):
             return None, None
         return gx, gy
@@ -848,27 +889,39 @@ class WorldScene(Scene):
 
     # ================= Draw =================
     def draw(self, screen):
-        screen.fill((15, 15, 25))
+        sw, sh = screen.get_size()
+        vw, vh = self.camera.view_w, self.camera.view_h
+        if (
+            self._view_surface is None
+            or self._view_surface.get_size() != (vw, vh)
+        ):
+            self._view_surface = pg.Surface((vw, vh))
+        view = self._view_surface
+        view.fill((15, 15, 25))
         cam_x, cam_y = int(self.camera.x), int(self.camera.y)
 
-        screen.blit(
+        view.blit(
             self.world._prerender,
             (0, 0),
-            (cam_x, cam_y, self.camera.view_w, self.camera.view_h),
+            (cam_x, cam_y, vw, vh),
         )
 
-        self._draw_pois(screen, cam_x, cam_y)
-        self._draw_fog(screen, cam_x, cam_y)
+        self._draw_pois(view, cam_x, cam_y)
+        self._draw_fog(view, cam_x, cam_y)
 
         # Маркеры — над туманом (мета-информация)
         if self.mode == "play":
-            self._draw_quest_targets(screen, cam_x, cam_y)
-            self._draw_waypoint(screen, cam_x, cam_y)
+            self._draw_quest_targets(view, cam_x, cam_y)
+            self._draw_waypoint(view, cam_x, cam_y)
 
         if self.mode == "spawn":
-            self._draw_hover(screen, cam_x, cam_y)
+            self._draw_hover(view, cam_x, cam_y)
         else:
-            self._draw_player(screen, cam_x, cam_y)
+            self._draw_player(view, cam_x, cam_y)
+
+        if (vw, vh) != (sw, sh):
+            view = pg.transform.scale(view, (sw, sh))
+        screen.blit(view, (0, 0))
 
         self._draw_hud(screen)
         self._draw_minimap(screen)
@@ -1158,7 +1211,7 @@ class WorldScene(Scene):
             self._minimap_full = show_full
 
         scaled = pg.transform.scale(self._minimap_surf, (MINIMAP_W, MINIMAP_H))
-        mm_x = self.camera.view_w - MINIMAP_W - 10
+        mm_x = screen.get_width() - MINIMAP_W - 10
         mm_y = 10
         screen.blit(scaled, (mm_x, mm_y))
         pg.draw.rect(screen, (150, 150, 170), (mm_x, mm_y, MINIMAP_W, MINIMAP_H), 2)
@@ -1227,6 +1280,16 @@ class WorldScene(Scene):
             pg.draw.circle(screen, (255, 60, 60), (px, py), 4)
             pg.draw.circle(screen, (255, 255, 255), (px, py), 4, 1)
 
+        zoom_label = self._font_small.render(
+            f"Масштаб: {int(round(self.camera.zoom * 100))}%  [колесо / +-]",
+            True,
+            (210, 220, 235),
+        )
+        screen.blit(
+            zoom_label,
+            (mm_x + MINIMAP_W - zoom_label.get_width(), mm_y + MINIMAP_H + 6),
+        )
+
     def _draw_message(self, screen):
         if self.message_timer <= 0 or not self.message:
             return
@@ -1241,11 +1304,11 @@ class WorldScene(Scene):
 
     def _draw_hint(self, screen):
         if self.mode == "spawn":
-            text = "ЛКМ / Enter — выбрать старт | WASD — панорама | I C K J"
+            text = "ЛКМ / Enter — выбрать старт | WASD — панорама | колесо — масштаб | I C K J"
         elif self.state.stamina > 0:
-            text = "WASD — шаг | R — отдых | T — быстрый путь | ПКМ — метка | Enter — войти"
+            text = "WASD — шаг | R — отдых | T — быстрый путь | ПКМ — метка | Enter — войти | колесо — масштаб"
         else:
-            text = "Нет сил — R в деревне | T — быстрый путь | ПКМ — метка"
+            text = "Нет сил — R в деревне | T — быстрый путь | ПКМ — метка | колесо — масштаб"
         surf = self._font_hint.render(text, True, (230, 230, 230))
         bg = pg.Surface((surf.get_width() + 16, surf.get_height() + 8))
         bg.set_alpha(160)
